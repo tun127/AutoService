@@ -30,11 +30,49 @@ npm ci --ignore-scripts --no-audit --no-fund
 
 ## 状态和接口
 
+[架构图与工单恢复时序](docs/architecture.md)
+
+### 三端调用约定
+
+| 入口 | 请求 | 说明 |
+| --- | --- | --- |
+| 车主 18716 | GET /mine、POST /chat、POST /booking | 车主会话绑定预览测试车。咨询返回草稿、修订号和参考价，预约必须显式确认 |
+| 维修 18718 | POST /api/arrive、/api/observe、/api/inspect_item、/api/confirm 等 | 先读取最新工单，按可用动作提交。手选候选传 candidate，确认、排除与未判定需传 source 和 note |
+| 后台 18717 | POST /api/claim、/api/return_case、/api/analyse | 复核需要管理员权限和当前等待标识，退回需接单本人填写意见。分析按日期和可选车型取数 |
+
+员工端使用 JSON 命令和独立的媒体上传接口，页面以普通 HTTP 响应更新。当前未实现 SSE 流式输出。后端通过 psycopg 执行参数化 SQL。
+
+### 技师确认示例
+
+先调用 GET /api/jobs/{id}，从返回值取 id、rev、body.wait_id 和 body.evidence。以下是 POST /api/confirm 的请求结构，占位符需替换为真实的当前值。只有在 diagnosis 阶段、技师核对了适用引文并取得实测结果后才提交。
+
+```json
+{
+  "request": "<本次操作的新 UUID>",
+  "job": "<工单 UUID>",
+  "rev": 4,
+  "wait_id": "<当前中断标识>",
+  "source": "<所选引文的 source>",
+  "note": "<脱敏的工况、实测值、单位及与判据的对照>"
+}
+```
+
+示例中的 4 也要替换成实际版本。响应包含 job、rev、phase、wait_id。只有进入 authorization 才表示确认通过。若回到 triage，重新读取工单并查看 body.advice 和 records。409 时先刷新，避免把旧反馈提交到新的检测步骤。
+
+| 状态码 | 常见情形 |
+| --- | --- |
+| 401 / 403 | 没有有效凭据或当前岗位无权操作 |
+| 404 / 409 | 员工端工单未找到，或版本、中断、排期存在冲突 |
+| 422 | 参数缺失、格式错误或不满足业务条件 |
+| 502 / 503 | 上游识别异常，或命令执行失败并回滚。部分可恢复的检索错误会保存为初诊暂停状态 |
+
+### 事务和媒体接口
+
 server.py 实现登录校验、角色权限、工单事务及 API。flow.py 编译 LangGraph 父图和接待、维修、售后三个子图。Python 选择业务入口，LLM 只能选择允许动作，无法直连 SQL。接待使用独立草稿线程，维修按 repair:工单号续跑，分析按报告请求隔离。PostgresSaver 与工单行、审计、资源占用共用数据库事务。失败回滚后用原请求重试，已成功的相同请求返回保存结果。当前事务包含模型调用，同工单长任务会等待，需在目标并发规模下实测。前端每次新操作生成新的请求号，网络中断应先刷新核对。
 
 - GET /api/state 返回授权工作区。GET /api/jobs/{id} 查看工单版本与允许动作。
-- POST /api/{action} 使用 Authorization Bearer 与 JSON。每条命令必带 request（UUID），已存在工单操作还需 job、rev，恢复需 wait_id、note。使用最新反馈携带的 source，签认需显式 confirm。参见 ui.js 和 verify.py。
-- POST /media/{job}/{kind} 接收去身份化原始图片或音频，最大 10 MB。document 直达 OCR，scene 直达 YOLO，voice 直达 ASR，unknown 经 VLM 分类后分发。识别结果先回填再经技师核对。设置 OCR_URL、YOLO_URL、ASR_URL、VLM_URL 及同前缀 _TOKEN。各服务接收 multipart 文件 file。OCR/ASR 返回 text，VLM 返回 category（document、scene 或 other）及 text，YOLO 返回 model=yolov8s、detections 数组，每项 label、confidence。仅允许授权的内网服务。未交付模型训练数据和权重。
+- POST /api/{action} 使用 Authorization Bearer 与 JSON。每条命令必带 request（UUID），已存在工单操作还需 job、rev，恢复需要 wait_id，大部分操作还需 note。使用最新反馈携带的 source，签认需显式 confirm。参见 ui.js 和 verify.py。
+- POST /media/{job}/{kind} 接收去身份化原始图片或音频，最大 10 MB。document 直达 OCR，scene 直达 YOLO，voice 直达 ASR，unknown 经 VLM 分类后分发。识别结果先回填再经技师核对。设置 OCR_URL、YOLO_URL、ASR_URL、VLM_URL 及同前缀 _TOKEN。浏览器向本地接口发送原始字节，本地接口向各识别服务发送 multipart 文件 file。OCR/ASR 返回 text，VLM 返回 category（document、scene 或 other）及 text，YOLO 返回 model=yolov8s、detections 数组，每项 label、confidence。仅允许授权的内网服务。未交付模型训练数据和权重。
 
 ## 知识库联调
 
@@ -48,4 +86,3 @@ knowledge.py 使用 Milvus BM25 和稠密向量 RRF 融合、Neo4j 别名匹配�
 ## 验收与生产阻断项
 
 正式开放前需要企业侧授权数据、车辆与客户关系核验、业务接口对接、真实工位及拖车资源、经过校准的资料库、视觉与语音服务。当前支持单组织内网岗位使用，缺少企业 SSO、凭据自动过期、跨门店数据隔离、细粒度车主授权、备份恢复演练、容量压测、监控告警、审计防篡改和数据留存清除策略。脱敏正则覆盖有限，原始输入可能进入检查点，禁止提交敏感资料。请在隔离环境完成安全和业务验收后再上线。
-
