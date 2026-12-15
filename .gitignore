@@ -1,0 +1,8 @@
+.private/
+.venv/
+node_modules/
+__pycache__/
+*.png
+*.zip
+.env
+*.log
